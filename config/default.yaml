@@ -1,0 +1,212 @@
+# Minimal reproduction config for the RTX-Lidar "sliding-points" issue.
+#
+# Convention: Z-up world, X = vehicle longitudinal (forward), Y = lateral (left).
+# Units: meters / kilograms.
+#
+# This config carries over only the simulation-setup parameters of the full
+# investigation harness, restricted to the PhysX Vehicle SDK case. The
+# alternative backends (wheeled_robot / lidar_only), the per-file debug-print
+# toggles, and the GenericModelOutput inspection block have all been removed.
+
+simulation_app:
+  headless: false
+  enable_motion_bvh: true     # Recommended by Isaac Sim docs for moving RTX sensors
+
+sim_time:
+  physics_dt: 0.001
+  rendering_dt: 0.1           # 10 Hz rendering (>= lidar rotation rate)
+  duration_s: 0.0            # 0 = run until the user presses Ctrl+C
+
+stage:
+  meters_per_unit: 1.0
+  kilograms_per_unit: 1.0
+  gravity_mps2: 9.81
+
+light:
+  dome_intensity: 400
+  sphere_intensity: 30000
+  sphere_radius_m: 1.5
+  sphere_position_m: [6.5, 0.0, 11.5]
+
+ground:
+  size_m: 200.0
+  static_friction: 0.9
+  dynamic_friction: 0.7
+  restitution: 0.0
+
+# PhysX Vehicle SDK (drive basic) car. The RTX lidar is mounted as a child of
+# this prim, so it rides on the chassis rigid body PhysX integrates each step.
+vehicle:
+  prim_path: "/World/Vehicle"
+  spawn_position_m: [0.0, 0.0, 1.5]              # z high enough so wheels don't penetrate ground
+  spawn_orientation_quat: [1.0, 0.0, 0.0, 0.0]   # heading along +X
+  mass_kg: 1800.0
+  chassis_box_dim_m:                             # full extents (length_x, width_y, height_z)
+    length: 4.8
+    width: 1.8
+    height: 1.0
+  chassis_half_height_m: 0.7                     # half height of the visible chassis box
+  chassis_clearance_m: 0.3                       # distance from ground to bottom of chassis box
+  com_height_to_ground_m: 0.75
+  wheel:
+    radius_m: 0.35
+    width_m: 0.15
+    mass_kg: 20.0
+  wheelbase_half_m: 1.6                          # |x| from origin to front/rear wheel
+  track_half_m: 0.8                              # |y| from origin to left/right wheel
+  max_steer_angle_rad: 0.5542
+  max_brake_torque_Nm: 3600.0
+  drive_peak_torque_Nm: 1000.0
+  tire:
+    friction: 0.9
+    longitudinal_stiffness: 5000.0
+    camber_stiffness: 0.0
+    lateral_stiffness_x: 2.0
+    lateral_stiffness_y: 17.0                    # multiplier of tire rest load
+  suspension:
+    spring_strength: 45000.0
+    spring_damping: 4500.0
+
+# Open-loop steering pattern. A continuous sine wave keeps the vehicle *always*
+# turning, so the lidar is constantly translating and rotating while it scans --
+# this is the motion that surfaces the sliding-points issue.
+controller:
+  accelerator: 0.5              # 0..1
+  steering_mode: "sine"         # "sine" (smooth weaving) or "square" (sharp zig-zag)
+  pattern_period_s: 5.0         # period of one full steering cycle (s)
+  steer_amplitude: 0.5          # 0..1, peak |steer| mapped onto max_steer_angle
+  warmup_s: 1.0                 # let the chassis settle before driving
+
+# ROS2 publisher configuration.
+#
+# When `enabled: true`, run.py enables the `isaacsim.ros2.bridge` extension and
+# publishes:
+#   * /clock              (rosgraph_msgs/Clock)        -- sim time
+#   * <odom.topic>        (nav_msgs/Odometry)          -- lidar pose in world frame
+#   * <point_cloud.topic> (sensor_msgs/PointCloud2)    -- lidar returns (XYZ)
+#
+# The sliding-points issue is visible directly in the debug-draw point cloud, so
+# this block can be turned off (`enabled: false`) to run without any ROS2
+# dependency. Each publisher fires from its own callback site
+# ("physics_callback" | "render_callback" | "main_loop") and is rate-gated at
+# `publish_rate_hz` of sim time (0 = publish every callback fire).
+ros2:
+  enabled: true
+  node_name: "rtxlidar_sliding_test"
+  publish_rate_hz: 0
+  clock:
+    enabled: true
+    topic: "/clock"
+    queue_size: 10
+    callback: "physics_callback"
+  odom:
+    enabled: true
+    topic: "/ground_truth/odom/lidar"
+    queue_size: 10
+    parent_frame: "world"
+    child_frame: "lidar"
+    callback: "physics_callback"
+  point_cloud:
+    enabled: true
+    topic: "/sim_lidar/point_cloud"
+    queue_size: 10
+    frame: "lidar"
+    callback: "main_loop"
+    # Which clock to stamp the PointCloud2 with. One of:
+    #   "sim_time"    -- current sim time at publish (matches /clock + odom).
+    #   "render_time" -- lidar.get_current_frame()["rendering_time"], the time
+    #                    the lidar frame was rendered. Used to probe the
+    #                    rendering-frame-delay effect.
+    stamp_source: "render_time"
+
+# RTX Lidar configuration. The lidar is created as a child of the vehicle prim;
+# `lidar.prim_path` is overwritten by run.py to "<vehicle.prim_path>/Lidar".
+lidar:
+  prim_path: "/World/Vehicle/Lidar"
+  translation_m: [0.0, 0.0, 1.5]                # lidar above the chassis center
+  orientation_quat: [1.0, 0.0, 0.0, 0.0]        # identity (forward = +X, up = +Z)
+  config_file_name: "Example_Rotary"            # bundled lidar config
+  variant: null                                 # set if the config requires a variant
+  enable_visualization: true                    # attaches RtxLidarDebugDrawPointCloud writer
+  attach_point_cloud_annotator: true
+  # Annotator used to extract the XYZ point cloud (also read back by the ROS2
+  # publisher). One of:
+  #   "IsaacCreateRTXLidarScanBuffer"                -- accumulating; full scan rotation.
+  #   "IsaacExtractRTXSensorPointCloudNoAccumulator" -- non-accumulating; per-tick batch.
+  point_cloud_annotator: "IsaacCreateRTXLidarScanBuffer"
+
+  # USD custom attributes set on the lidar prim before world.reset(). Names
+  # mirror the OmniSensorGenericLidarCoreAPI schema. Motion compensation is the
+  # most relevant knob for the sliding-points issue.
+  custom_attributes:
+    "omni:sensor:Core:outputMotionCompensationState": "COMPENSATED"  # "NONCOMPENSATED" | "COMPENSATED"
+    "omni:sensor:Core:outputFrameOfReference": "SENSOR"
+    "omni:sensor:Core:scanType": "ROTARY"
+    "omni:sensor:Core:pulseTimeNs": 6
+    "omni:sensor:Core:scanRateBaseHz": 10
+    "omni:sensor:Core:patternFiringRateHz": 36000
+    "omni:sensor:Core:numberOfEmitters": 128
+    "omni:sensor:Core:numberOfChannels": 128
+
+# Landmarks scanned by the lidar.
+#
+# The vehicle spawns at (0, 0) heading +X and weaves around the y=0 axis with a
+# small lateral excursion, so the landmarks are placed in two staggered side
+# lanes well clear of the trajectory:
+#   - cubes     at |y| = 6 m,  alternating sides every 10 m of X
+#   - cylinders at |y| = 12 m, alternating sides every 10 m of X (offset by 5)
+landmarks:
+  prim_root: "/World/Landmarks"
+  cubes:
+    enabled: true
+    size_m: 1.5
+    height_m: 1.5
+    color_rgb: [0.9, 0.2, 0.2]
+    # Positions (x, y) in world frame. Z is set automatically to height/2.
+    positions:
+      - [-10.0,   6.0]
+      - [  0.0,  -6.0]
+      - [ 10.0,   6.0]
+      - [ 20.0,  -6.0]
+      - [ 30.0,   6.0]
+      - [ 40.0,  -6.0]
+      - [ 50.0,   6.0]
+      - [ 60.0,  -6.0]
+      - [ 70.0,   6.0]
+      - [ 80.0,  -6.0]
+      - [ 90.0,   6.0]
+      - [100.0,  -6.0]
+      - [110.0,   6.0]
+      - [120.0,  -6.0]
+      - [130.0,   6.0]
+      - [140.0,  -6.0]
+      - [150.0,   6.0]
+      - [160.0,  -6.0]
+      - [170.0,   6.0]
+      - [180.0,  -6.0]
+  cylinders:
+    enabled: true
+    radius_m: 0.6
+    height_m: 2.0
+    color_rgb: [0.2, 0.6, 0.9]
+    positions:
+      - [ -5.0, -12.0]
+      - [  5.0,  12.0]
+      - [ 15.0, -12.0]
+      - [ 25.0,  12.0]
+      - [ 35.0, -12.0]
+      - [ 45.0,  12.0]
+      - [ 55.0, -12.0]
+      - [ 65.0,  12.0]
+      - [ 75.0, -12.0]
+      - [ 85.0,  12.0]
+      - [ 95.0, -12.0]
+      - [105.0,  12.0]
+      - [115.0, -12.0]
+      - [125.0,  12.0]
+      - [135.0, -12.0]
+      - [145.0,  12.0]
+      - [155.0, -12.0]
+      - [165.0,  12.0]
+      - [175.0, -12.0]
+      - [185.0,  12.0]
